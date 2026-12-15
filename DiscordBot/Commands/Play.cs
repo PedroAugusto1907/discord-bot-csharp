@@ -105,10 +105,10 @@ public class Play(IAudioService audioService, PlayerService playerService, ILogg
             player.TextChannelId = Context.Channel.Id;
 
             if (resultTracks.Playlist is { } playlist) {
-                await player.SafeEnqueueAndPlayAsync(validTracks);
+                await player.SafeEnqueueAndPlayAsync(validTracks, Context.User.Id);
                 await FollowupAsync($"Playlist **{playlist.Name}** adicionada com {validTracks.Count} músicas");
             } else {
-                var started = await player.SafeEnqueueAndPlayAsync([validTracks[0]]);
+                var started = await player.SafeEnqueueAndPlayAsync([validTracks[0]], Context.User.Id);
                 await FollowupAsync($"{(started ? "Tocando agora" : "Adicionado na fila")}: **{validTracks[0].Title}**");
             }
         } catch (PlayerBusyException) {

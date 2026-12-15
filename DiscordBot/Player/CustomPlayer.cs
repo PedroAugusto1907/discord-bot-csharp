@@ -23,10 +23,13 @@ public class CustomPlayer(
 
     // A mensagem atual pode estar num canal diferente do TextChannelId
     private ulong _currentMessageChannelId;
+    private ITrackQueueItem? _currentMessageItem;
     
     private readonly SemaphoreSlim _lock = new(1, 1);
     
     private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(3);
+
+    private const int MaxNextTitleLength = 200;
 
     private readonly Lock _messageQueueGate = new();
     private Task _messageQueue = Task.CompletedTask;
@@ -54,37 +57,29 @@ public class CustomPlayer(
         using var _ = await TryAcquireLockAsync();
 
         if (RepeatMode == TrackRepeatMode.Track && !IsManualSkip) {
-            EnqueueMessageUpdate(UpdateControlsAsync);
+            EnqueueMessageUpdate(UpdateMessageAsync);
             return;
         }
 
         RepeatMode = TrackRepeatMode.None;
         IsManualSkip = false;
 
-        var track = trackItem.Track;
-        if (track is null) return;
+        if (trackItem.Track is null) return;
 
-        EnqueueMessageUpdate(() => SendNowPlayingAsync(track));
+        EnqueueMessageUpdate(() => SendNowPlayingAsync(trackItem));
     }
 
-    private async Task SendNowPlayingAsync(LavalinkTrack track) {
+    private async Task SendNowPlayingAsync(ITrackQueueItem item) {
         if (IsDisposed) return;
-
-        var duration = track.Duration == TimeSpan.MaxValue ? "∞" : FormatDuration(track.Duration);
-
-        var embed = new EmbedProperties()
-            .WithColor(new Color(0, 200, 100))
-            .WithTitle("Tocando agora 🎵")
-            .WithDescription($"[{track.Title} | {duration}]({track.Uri})")
-            .WithThumbnail(new EmbedThumbnailProperties(track.ArtworkUri?.ToString() ?? ""));
 
         var channelId = TextChannelId;
         var msg = await restClient.SendMessageAsync(channelId,
             new MessageProperties()
-                .WithEmbeds([embed])
+                .WithEmbeds([BuildEmbed(item, includeNext: true)])
                 .WithComponents([BuildControlRow()]));
 
         _currentMessageChannelId = channelId;
+        _currentMessageItem = item;
         CurrentMessageId = msg.Id;
 
         if (IsDisposed) {
@@ -178,6 +173,36 @@ public class CustomPlayer(
         }
     }
 
+    private EmbedProperties BuildEmbed(ITrackQueueItem item, bool includeNext) {
+        var track = item.Track!;
+        var fields = new List<EmbedFieldProperties>();
+
+        if (item is RequestedTrackItem { RequesterId: var requesterId }) {
+            // Menções dentro de embeds não notificam a pessoa
+            fields.Add(new EmbedFieldProperties().WithName("Pedida por").WithValue($"<@{requesterId}>").WithInline());
+        }
+
+        if (includeNext && GetNextText() is { } next) {
+            fields.Add(new EmbedFieldProperties().WithName("Próxima").WithValue(next).WithInline());
+        }
+
+        return new EmbedProperties()
+            .WithColor(new Color(0, 200, 100))
+            .WithTitle("Tocando agora 🎵")
+            .WithDescription($"[{track.Title} | {FormatDuration(track.Duration)}]({track.Uri})")
+            .WithThumbnail(new EmbedThumbnailProperties(track.ArtworkUri?.ToString() ?? ""))
+            .WithFields(fields);
+    }
+
+    private string? GetNextText() {
+        if (RepeatMode == TrackRepeatMode.Track) return "🔁 Esta música, em loop";
+        if (Queue.Peek()?.Track is not { } next) return null;
+
+        // O Discord recusa a mensagem inteira se um campo passar de 1024 caracteres
+        var title = next.Title.Length > MaxNextTitleLength ? $"{next.Title[..MaxNextTitleLength]}…" : next.Title;
+        return $"{title} | {FormatDuration(next.Duration)}";
+    }
+
     public ActionRowProperties BuildControlRow() {
         var pauseStyle = State == PlayerState.Paused ? ButtonStyle.Success : ButtonStyle.Primary;
         var loopStyle = RepeatMode == TrackRepeatMode.Track ? ButtonStyle.Success : ButtonStyle.Primary;
@@ -191,21 +216,27 @@ public class CustomPlayer(
         ]);
     }
 
-    private async Task UpdateControlsAsync() {
-        if (CurrentMessageId is null) return;
+    private async Task UpdateMessageAsync() {
+        if (CurrentMessageId is null || _currentMessageItem is not { } item) return;
 
-        await restClient.ModifyMessageAsync(_currentMessageChannelId, CurrentMessageId.Value, msg => msg.WithComponents([BuildControlRow()]));
+        await restClient.ModifyMessageAsync(_currentMessageChannelId, CurrentMessageId.Value, msg => msg
+            .WithEmbeds([BuildEmbed(item, includeNext: true)])
+            .WithComponents([BuildControlRow()]));
     }
 
     private async Task DisableControlsAsync() {
-        if (CurrentMessageId is null) return;
+        if (CurrentMessageId is null || _currentMessageItem is not { } item) return;
 
         try {
-            await restClient.ModifyMessageAsync(_currentMessageChannelId, CurrentMessageId.Value, msg => msg.WithComponents([]));
+            // A mensagem fica no histórico do chat, onde a "Próxima" deixaria de fazer sentido
+            await restClient.ModifyMessageAsync(_currentMessageChannelId, CurrentMessageId.Value, msg => msg
+                .WithEmbeds([BuildEmbed(item, includeNext: false)])
+                .WithComponents([]));
         } catch (Exception e) {
             logger.LogError(e, "Não foi possível remover botões da mensagem {MessageId}", CurrentMessageId);
         } finally {
             CurrentMessageId = null;
+            _currentMessageItem = null;
         }
     }
 
@@ -225,18 +256,19 @@ public class CustomPlayer(
             await PauseAsync();
         }
 
-        EnqueueMessageUpdate(UpdateControlsAsync);
+        EnqueueMessageUpdate(UpdateMessageAsync);
     }
     
     public async Task SafeShuffleAsync() {
         using var _ = await AcquireLockAsync();
         await Queue.ShuffleAsync();
+        EnqueueMessageUpdate(UpdateMessageAsync);
     }
 
     public async Task SafeToggleLoopAsync() {
         using var _ = await AcquireLockAsync();
         RepeatMode = RepeatMode == TrackRepeatMode.Track ? TrackRepeatMode.None : TrackRepeatMode.Track;
-        EnqueueMessageUpdate(UpdateControlsAsync);
+        EnqueueMessageUpdate(UpdateMessageAsync);
     }
     
     public async Task SafeStopAsync() {
@@ -251,12 +283,15 @@ public class CustomPlayer(
     
     /// <summary>Adiciona as faixas na fila e começa a tocar se o player estiver parado.</summary>
     /// <returns><c>true</c> se a reprodução foi iniciada por esta chamada.</returns>
-    public async Task<bool> SafeEnqueueAndPlayAsync(IReadOnlyList<LavalinkTrack> tracks) {
+    public async Task<bool> SafeEnqueueAndPlayAsync(IReadOnlyList<LavalinkTrack> tracks, ulong requesterId) {
         using var _ = await AcquireLockAsync();
 
-        await Queue.AddRangeAsync(tracks.Select(t => new TrackQueueItem(t)).ToList());
+        await Queue.AddRangeAsync(tracks.Select(t => new RequestedTrackItem(t, requesterId)).ToList());
 
-        if (State != PlayerState.NotPlaying) return false;
+        if (State != PlayerState.NotPlaying) {
+            EnqueueMessageUpdate(UpdateMessageAsync);
+            return false;
+        }
 
         IsManualSkip = true;
         await SkipAsync();
@@ -287,6 +322,7 @@ public class CustomPlayer(
             // Nada tocava antes, ou um /play chegou primeiro: só devolve as faixas para a fila
             if (snapshot.Current is not null) await Queue.AddAsync(snapshot.Current);
             await Queue.AddRangeAsync(snapshot.Queue);
+            EnqueueMessageUpdate(UpdateMessageAsync);
             return;
         }
 
@@ -325,6 +361,7 @@ public class CustomPlayer(
     }
 
     private static string FormatDuration(TimeSpan d) {
+        if (d == TimeSpan.MaxValue) return "∞";
         if (d.Hours > 0) return $"{d.Hours}h {d.Minutes}m {d.Seconds}s";
         if (d.Minutes > 0) return $"{d.Minutes}m {d.Seconds}s";
         return $"{d.Seconds}s";
