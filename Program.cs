@@ -14,9 +14,12 @@ using NetCord.Hosting.Services;
 using NetCord.Hosting.Services.ComponentInteractions;
 using NetCord.Services.ComponentInteractions;
 using Serilog;
+using Serilog.Events;
 
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
+    .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+    .MinimumLevel.Override("System.Net.Http", LogEventLevel.Warning)
     .Enrich.FromLogContext()
     .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}")
     .WriteTo.File("logs/bot-.log", rollingInterval: RollingInterval.Day,
@@ -30,7 +33,7 @@ try {
         .CreateDefaultBuilder(args)
         .UseSerilog()
         .UseDiscordGateway(opt => {
-            opt.Intents = GatewayIntents.Guilds | GatewayIntents.GuildMessages | GatewayIntents.GuildVoiceStates | GatewayIntents.MessageContent;
+            opt.Intents = GatewayIntents.Guilds | GatewayIntents.GuildVoiceStates;
         })
         .UseApplicationCommands<SlashCommandInteraction, SlashCommandContext>()
         .UseApplicationCommands<MessageCommandInteraction,  MessageCommandContext>()
@@ -38,6 +41,8 @@ try {
         .ConfigureServices((ctx, services) => {
             services.AddGatewayHandlers(typeof(Program).Assembly);
             services.AddSingleton<ActivityService>();
+            services.AddSingleton<PlayerService>();
+            services.AddHostedService<LavalinkRecoveryService>();
             services.AddLavalink();
 
             services.ConfigureLavalink(config => {
@@ -59,6 +64,7 @@ try {
     await host.RunAsync();
 } catch (Exception ex) {
     Log.Fatal(ex, "Bot morreu inesperadamente");
+    Environment.ExitCode = 1; // permite que o systemd (Restart=on-failure) reinicie o bot
 } finally {
     Log.CloseAndFlush();
 }

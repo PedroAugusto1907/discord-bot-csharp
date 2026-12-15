@@ -9,6 +9,9 @@ using NetCord.Rest;
 namespace DiscordBot.Events;
 
 public class Ready(ActivityService activityService, RestClient restClient, ILogger<Ready> logger, IConfiguration config) : IReadyGatewayHandler {
+    // Estático para valer por todo o processo: o Ready dispara de novo a cada nova sessão do gateway
+    private static int _avatarUpdated;
+
     public async ValueTask HandleAsync(ReadyEventArgs args) {
         logger.LogInformation("Bot está rodando! Logado como {Username}#{Discriminator} | Servidores: {GuildCount}",
             args.User.Username,
@@ -17,7 +20,7 @@ public class Ready(ActivityService activityService, RestClient restClient, ILogg
 
         await activityService.InitializeAsync(args.GuildIds);
         
-        await UpdateAvatarAsync();
+        if (Interlocked.Exchange(ref _avatarUpdated, 1) == 0) await UpdateAvatarAsync();
     }
 
     private async Task UpdateAvatarAsync() {
@@ -41,6 +44,7 @@ public class Ready(ActivityService activityService, RestClient restClient, ILogg
 
             logger.LogInformation("Avatar atualizado com sucesso");
         } catch (Exception ex) {
+            Interlocked.Exchange(ref _avatarUpdated, 0); // tenta de novo no próximo Ready
             logger.LogWarning("Não foi possível atualizar o avatar: {Erro}", ex.Message);
         }
     }

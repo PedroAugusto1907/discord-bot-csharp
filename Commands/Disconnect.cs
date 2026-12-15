@@ -1,12 +1,13 @@
 ﻿using DiscordBot.Player;
 using Lavalink4NET;
+using Microsoft.Extensions.Logging;
 using NetCord;
 using NetCord.Rest;
 using NetCord.Services.ApplicationCommands;
 
 namespace DiscordBot.Commands;
 
-public class Disconnect(IAudioService audioService) : ApplicationCommandModule<SlashCommandContext> {
+public class Disconnect(IAudioService audioService, ILogger<Disconnect> logger) : ApplicationCommandModule<SlashCommandContext> {
     [SlashCommand("dc", "Desconecta o bot")]
     public async Task DisconnectAsync() {
         await RespondAsync(InteractionCallback.DeferredMessage(flags: MessageFlags.Ephemeral));
@@ -16,18 +17,8 @@ public class Disconnect(IAudioService audioService) : ApplicationCommandModule<S
             return;
         }
 
-        ulong voiceChannelId;
-
-        try {
-            var voiceState = await Context.Guild.GetUserVoiceStateAsync(Context.User.Id);
-
-            if (voiceState?.ChannelId is null) {
-                await FollowupAsync("Você não está em um canal de voz");
-                return;
-            }
-
-            voiceChannelId = voiceState.ChannelId.Value;
-        } catch {
+        if (!Context.Guild.VoiceStates.TryGetValue(Context.User.Id, out var voiceState)
+            || voiceState.ChannelId is not { } voiceChannelId) {
             await FollowupAsync("Você não está em um canal de voz");
             return;
         }
@@ -44,24 +35,24 @@ public class Disconnect(IAudioService audioService) : ApplicationCommandModule<S
             return;
         }
 
-        if (player.IsGhost) {
-            await player.DisposeAsync();
-            await FollowupAsync("Player fantasma detectado e desconectado com sucesso");
-            return;
-        }
+        var isGhost = player.IsGhost;
 
-        if (player.VoiceChannelId != voiceChannelId) {
+        if (!isGhost && player.VoiceChannelId != voiceChannelId) {
             await FollowupAsync("Você precisa estar no mesmo canal que o bot");
             return;
         }
 
-        await player.Lock.WaitAsync();
-
         try {
-            await player.DisposeAsync();
-            await FollowupAsync("Desconectado com sucesso");
-        } finally {
-            player.Lock.Release();
+            await player.SafeDisposeAsync();
+        } catch (PlayerBusyException) {
+            await FollowupAsync("O player está ocupado processando outra ação. Tente novamente em instantes.");
+            return;
+        } catch (Exception e) {
+            logger.LogError(e, "Erro ao desconectar o player na guild {GuildId}", Context.Guild.Id);
+            await FollowupAsync("Erro ao desconectar o bot");
+            return;
         }
+
+        await FollowupAsync(isGhost ? "Player fantasma detectado e desconectado com sucesso" : "Desconectado com sucesso");
     }
 }

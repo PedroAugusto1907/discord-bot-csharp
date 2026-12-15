@@ -1,6 +1,7 @@
 ﻿using Lavalink4NET.Players;
 using Lavalink4NET.Players.Queued;
 using Lavalink4NET.Protocol.Payloads.Events;
+using Lavalink4NET.Tracks;
 using Microsoft.Extensions.Logging;
 using NetCord;
 using NetCord.Gateway;
@@ -8,20 +9,29 @@ using NetCord.Rest;
 
 namespace DiscordBot.Player;
 
+public sealed class PlayerBusyException(string message) : Exception(message);
+
 public class CustomPlayer(
     IPlayerProperties<CustomPlayer, CustomPlayerOptions> properties,
     RestClient restClient,
     GatewayClient gatewayClient,
     ILogger<CustomPlayer> logger) : QueuedLavalinkPlayer(properties) {
-    private ulong _textChannelId = properties.Options.Value.TextChannelId;
+    /// <summary>Canal que recebe as próximas mensagens do player (o do último /play).</summary>
+    public ulong TextChannelId { get; set; } = properties.Options.Value.TextChannelId;
 
     public ulong? CurrentMessageId { get; private set; }
 
+    // A mensagem atual pode estar num canal diferente do TextChannelId
+    private ulong _currentMessageChannelId;
+    
     private readonly SemaphoreSlim _lock = new(1, 1);
+    
+    private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(3);
 
-    public SemaphoreSlim Lock => _lock;
+    private readonly Lock _messageQueueGate = new();
+    private Task _messageQueue = Task.CompletedTask;
 
-    public bool IsManualSkip { get; set; }
+    public bool IsManualSkip { get; private set; }
 
     private int _disposedFlag = 0;
     public bool IsDisposed => _disposedFlag == 1;
@@ -32,10 +42,7 @@ public class CustomPlayer(
 
             if (!gatewayClient.Cache.Guilds.TryGetValue(GuildId, out var guild)) return true;
 
-            var botId = gatewayClient.Cache.User?.Id;
-            if (botId is null) return true;
-            
-            if (!guild.VoiceStates.TryGetValue(botId.Value, out var botVoiceState)) return true;
+            if (!guild.VoiceStates.TryGetValue(gatewayClient.Id, out var botVoiceState)) return true;
 
             return botVoiceState.ChannelId is null;
         }
@@ -44,8 +51,10 @@ public class CustomPlayer(
     protected override async ValueTask NotifyTrackStartedAsync(ITrackQueueItem trackItem, CancellationToken cancellationToken = default) {
         await base.NotifyTrackStartedAsync(trackItem, cancellationToken);
 
+        using var _ = await TryAcquireLockAsync();
+
         if (RepeatMode == TrackRepeatMode.Track && !IsManualSkip) {
-            await UpdateControlsAsync();
+            EnqueueMessageUpdate(UpdateControlsAsync);
             return;
         }
 
@@ -55,6 +64,12 @@ public class CustomPlayer(
         var track = trackItem.Track;
         if (track is null) return;
 
+        EnqueueMessageUpdate(() => SendNowPlayingAsync(track));
+    }
+
+    private async Task SendNowPlayingAsync(LavalinkTrack track) {
+        if (IsDisposed) return;
+
         var duration = track.Duration == TimeSpan.MaxValue ? "∞" : FormatDuration(track.Duration);
 
         var embed = new EmbedProperties()
@@ -63,11 +78,13 @@ public class CustomPlayer(
             .WithDescription($"[{track.Title} | {duration}]({track.Uri})")
             .WithThumbnail(new EmbedThumbnailProperties(track.ArtworkUri?.ToString() ?? ""));
 
-        var msg = await restClient.SendMessageAsync(_textChannelId,
+        var channelId = TextChannelId;
+        var msg = await restClient.SendMessageAsync(channelId,
             new MessageProperties()
                 .WithEmbeds([embed])
-                .WithComponents([BuildControlRow()]), cancellationToken: cancellationToken);
+                .WithComponents([BuildControlRow()]));
 
+        _currentMessageChannelId = channelId;
         CurrentMessageId = msg.Id;
 
         if (IsDisposed) {
@@ -75,25 +92,90 @@ public class CustomPlayer(
         }
     }
 
-    protected override async ValueTask
-        NotifyTrackEndedAsync(ITrackQueueItem trackItem, TrackEndReason endReason, CancellationToken cancellationToken = default) {
-        await base.NotifyTrackEndedAsync(trackItem, endReason, cancellationToken);
+    protected override async ValueTask NotifyTrackEndedAsync(ITrackQueueItem trackItem, TrackEndReason endReason, CancellationToken cancellationToken = default) {
+        // O lock cobre também o avanço da fila feito pela classe base, para não concorrer com /play e botões
+        using var _ = await TryAcquireLockAsync();
+
+        // Uma faixa que falha ao carregar seria repetida para sempre se o loop continuasse ligado
+        if (endReason == TrackEndReason.LoadFailed && RepeatMode == TrackRepeatMode.Track) {
+            logger.LogWarning("Faixa em loop falhou ao carregar na guild {GuildId}, desligando o loop", GuildId);
+            RepeatMode = TrackRepeatMode.None;
+        }
+
+        // Se um /play já iniciou outra faixa enquanto este evento esperava o lock, avançar de novo a pularia
+        var alreadyAdvanced = endReason is TrackEndReason.Finished or TrackEndReason.LoadFailed
+            && CurrentItem is not null && !ReferenceEquals(CurrentItem, trackItem);
+        if (!alreadyAdvanced) await base.NotifyTrackEndedAsync(trackItem, endReason, cancellationToken);
 
         if (RepeatMode == TrackRepeatMode.Track && !IsManualSkip) {
             return;
         }
 
-        await DisableControlsAsync();
+        EnqueueMessageUpdate(DisableControlsAsync);
+    }
+
+    protected override async ValueTask NotifyTrackStuckAsync(ITrackQueueItem trackItem, TimeSpan threshold, CancellationToken cancellationToken = default) {
+        await base.NotifyTrackStuckAsync(trackItem, threshold, cancellationToken);
+
+        using var _ = await TryAcquireLockAsync();
+
+        if (!ReferenceEquals(CurrentItem, trackItem)) return; // já trocou de faixa
+
+        logger.LogWarning("Faixa travada há {Threshold} na guild {GuildId}, pulando", threshold, GuildId);
+        IsManualSkip = true;
+        await SkipAsync(cancellationToken: cancellationToken);
+    }
+
+    public override async ValueTask StopAsync(CancellationToken cancellationToken = default) {
+        await base.StopAsync(cancellationToken);
+
+        // O Lavalink mantém a pausa ao parar, e a próxima faixa começaria pausada
+        if (IsPaused) await ResumeAsync(cancellationToken);
     }
 
     protected override async ValueTask DisposeAsyncCore() {
         if (Interlocked.Exchange(ref _disposedFlag, 1) == 1) return;
 
-        await base
-            .DisposeAsyncCore()
-            .ConfigureAwait(false);
+        try {
+            await base
+                .DisposeAsyncCore()
+                .ConfigureAwait(false);
+        } catch (Exception e) {
+            // Sem o Lavalink (fora do ar ou reiniciado), a classe base falha antes de sair do canal de voz
+            logger.LogWarning("Lavalink não confirmou o fim do player na guild {GuildId}: {Erro}", GuildId, e.Message);
+            await LeaveVoiceChannelAsync();
+        }
 
-        await DisableControlsAsync();
+        // Aqui vale esperar: no desligamento do bot, os botões precisam sair antes do processo encerrar
+        EnqueueMessageUpdate(DisableControlsAsync);
+        await _messageQueue;
+    }
+
+    private async Task LeaveVoiceChannelAsync() {
+        try {
+            await DiscordClient.SendVoiceUpdateAsync(GuildId, null);
+        } catch (Exception e) {
+            logger.LogError(e, "Não foi possível sair do canal de voz na guild {GuildId}", GuildId);
+        }
+    }
+
+    // ---- Fila de atualizações da mensagem no Discord ----
+    // Os eventos do Lavalink são processados um a um para todas as guilds, então as chamadas ao Discord
+    // rodam fora desse fluxo. A fila mantém a ordem (remover botões antigos -> enviar nova mensagem).
+    private void EnqueueMessageUpdate(Func<Task> update) {
+        lock (_messageQueueGate) {
+            _messageQueue = RunAfterAsync(_messageQueue, update);
+        }
+    }
+
+    private async Task RunAfterAsync(Task previous, Func<Task> update) {
+        await previous.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+
+        try {
+            await update();
+        } catch (Exception e) {
+            logger.LogError(e, "Erro ao atualizar a mensagem do player na guild {GuildId}", GuildId);
+        }
     }
 
     public ActionRowProperties BuildControlRow() {
@@ -109,21 +191,136 @@ public class CustomPlayer(
         ]);
     }
 
-    public async Task UpdateControlsAsync() {
+    private async Task UpdateControlsAsync() {
         if (CurrentMessageId is null) return;
 
-        await restClient.ModifyMessageAsync(_textChannelId, CurrentMessageId.Value, msg => msg.WithComponents([BuildControlRow()]));
+        await restClient.ModifyMessageAsync(_currentMessageChannelId, CurrentMessageId.Value, msg => msg.WithComponents([BuildControlRow()]));
     }
 
-    public async Task DisableControlsAsync() {
+    private async Task DisableControlsAsync() {
         if (CurrentMessageId is null) return;
 
         try {
-            await restClient.ModifyMessageAsync(_textChannelId, CurrentMessageId.Value, msg => msg.WithComponents([]));
+            await restClient.ModifyMessageAsync(_currentMessageChannelId, CurrentMessageId.Value, msg => msg.WithComponents([]));
         } catch (Exception e) {
             logger.LogError(e, "Não foi possível remover botões da mensagem {MessageId}", CurrentMessageId);
         } finally {
             CurrentMessageId = null;
+        }
+    }
+
+    // ---- Operações protegidas por lock ----
+    public async Task SafeSkipAsync() {
+        using var _ = await AcquireLockAsync();
+        IsManualSkip = true;
+        await SkipAsync();
+    }
+    
+    public async Task SafeTogglePauseAsync() {
+        using var _ = await AcquireLockAsync();
+
+        if (State == PlayerState.Paused) {
+            await ResumeAsync();
+        } else {
+            await PauseAsync();
+        }
+
+        EnqueueMessageUpdate(UpdateControlsAsync);
+    }
+    
+    public async Task SafeShuffleAsync() {
+        using var _ = await AcquireLockAsync();
+        await Queue.ShuffleAsync();
+    }
+
+    public async Task SafeToggleLoopAsync() {
+        using var _ = await AcquireLockAsync();
+        RepeatMode = RepeatMode == TrackRepeatMode.Track ? TrackRepeatMode.None : TrackRepeatMode.Track;
+        EnqueueMessageUpdate(UpdateControlsAsync);
+    }
+    
+    public async Task SafeStopAsync() {
+        using var _ = await AcquireLockAsync();
+        await StopAsync();
+    }
+    
+    public async Task SafeDisposeAsync() {
+        using var _ = await AcquireLockAsync();
+        await DisposeAsync();
+    }
+    
+    /// <summary>Adiciona as faixas na fila e começa a tocar se o player estiver parado.</summary>
+    /// <returns><c>true</c> se a reprodução foi iniciada por esta chamada.</returns>
+    public async Task<bool> SafeEnqueueAndPlayAsync(IReadOnlyList<LavalinkTrack> tracks) {
+        using var _ = await AcquireLockAsync();
+
+        await Queue.AddRangeAsync(tracks.Select(t => new TrackQueueItem(t)).ToList());
+
+        if (State != PlayerState.NotPlaying) return false;
+
+        IsManualSkip = true;
+        await SkipAsync();
+        return true;
+    }
+
+    /// <summary>Encerra o player e devolve o estado necessário para recriá-lo.</summary>
+    public async Task<PlayerSnapshot> SafeDetachAsync() {
+        using var _ = await TryAcquireLockAsync();
+
+        // Última posição informada pelo Lavalink; Position.Position continuaria avançando durante a queda
+        var snapshot = new PlayerSnapshot(CurrentItem,
+            Position?.UnstretchedRelativePosition ?? TimeSpan.Zero,
+            Queue.ToList(),
+            IsPaused,
+            VoiceChannelId,
+            TextChannelId);
+
+        await DisposeAsync();
+        return snapshot;
+    }
+
+    /// <summary>Retoma a música e a fila de um player anterior. O loop volta desligado.</summary>
+    public async Task SafeRestoreAsync(PlayerSnapshot snapshot) {
+        using var _ = await AcquireLockAsync();
+
+        if (snapshot.Current is null || CurrentItem is not null) {
+            // Nada tocava antes, ou um /play chegou primeiro: só devolve as faixas para a fila
+            if (snapshot.Current is not null) await Queue.AddAsync(snapshot.Current);
+            await Queue.AddRangeAsync(snapshot.Queue);
+            return;
+        }
+
+        await Queue.AddRangeAsync(snapshot.Queue);
+        await PlayAsync(snapshot.Current, enqueue: false, new TrackPlayProperties(StartPosition: snapshot.Position));
+
+        if (snapshot.IsPaused) await PauseAsync();
+    }
+
+    /// <summary>Para eventos do Lavalink, que precisam ser processados mesmo se o lock não vier a tempo.</summary>
+    private async Task<IDisposable?> TryAcquireLockAsync() {
+        try {
+            return await AcquireLockAsync();
+        } catch (PlayerBusyException) {
+            return null; // o timeout já foi registrado no log
+        }
+    }
+
+    private async Task<IDisposable> AcquireLockAsync() {
+        if (await _lock.WaitAsync(LockTimeout)) {
+            return new LockReleaser(_lock);
+        }
+
+        logger.LogError("Timeout ao aguardar o lock do player na guild {GuildId}", GuildId);
+
+        throw new PlayerBusyException(
+            "O player está processando outra ação no momento. Tente novamente em instantes.");
+    }
+    
+    private sealed class LockReleaser(SemaphoreSlim semaphore) : IDisposable {
+        private int _released;
+
+        public void Dispose() {
+            if (Interlocked.Exchange(ref _released, 1) == 0) semaphore.Release();
         }
     }
 

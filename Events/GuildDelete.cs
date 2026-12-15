@@ -11,6 +11,6 @@ public class GuildLeave(ActivityService activityService, ILogger<GuildLeave> log
 
         logger.LogInformation("Bot removido do servidor ID: {GuildId}", args.GuildId);
 
-        await activityService.GuildLeftAsync();
+        await activityService.GuildLeftAsync(args.GuildId);
     }
 }

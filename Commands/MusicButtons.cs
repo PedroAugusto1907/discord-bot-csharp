@@ -1,146 +1,75 @@
 ﻿using DiscordBot.Player;
 using Lavalink4NET;
-using Lavalink4NET.Players.Queued;
+using Microsoft.Extensions.Logging;
 using NetCord.Services.ComponentInteractions;
-using Lavalink4NET.Players;
 using NetCord;
 using NetCord.Rest;
 
 namespace DiscordBot.Commands;
 
-public class MusicButtons(IAudioService audioService) : ComponentInteractionModule<ButtonInteractionContext> {
+public class MusicButtons(IAudioService audioService, ILogger<MusicButtons> logger) : ComponentInteractionModule<ButtonInteractionContext> {
+    [ComponentInteraction("bt-skip")]
+    public Task SkipAsync() => ExecuteAsync(player => player.SafeSkipAsync());
+
+    [ComponentInteraction("bt-pausePlay")]
+    public Task PausePlayAsync() => ExecuteAsync(player => player.SafeTogglePauseAsync());
+
+    [ComponentInteraction("bt-shuffle")]
+    public Task ShuffleAsync() => ExecuteAsync(player => player.SafeShuffleAsync());
+
+    [ComponentInteraction("bt-loop")]
+    public Task LoopAsync() => ExecuteAsync(player => player.SafeToggleLoopAsync());
+
+    [ComponentInteraction("bt-stop")]
+    public Task StopAsync() => ExecuteAsync(player => player.SafeStopAsync());
+
+    private async Task ExecuteAsync(Func<CustomPlayer, Task> action) {
+        // Responde antes de tudo: o Discord invalida a interação depois de 3 segundos
+        await RespondAsync(InteractionCallback.DeferredModifyMessage);
+
+        try {
+            var player = await GetPlayerAsync();
+            if (player is not null) await action(player);
+        } catch (PlayerBusyException) {
+            await SendErrorAsync("O player está ocupado processando outra ação. Tente novamente em instantes.");
+        } catch (Exception e) {
+            logger.LogError(e, "Erro ao executar o botão {CustomId}", Context.Interaction.Data.CustomId);
+            await SendErrorAsync("Não foi possível executar esta ação. Tente novamente em instantes.");
+        }
+    }
+
     private async Task<CustomPlayer?> GetPlayerAsync() {
-        var player = await audioService.Players.GetPlayerAsync<CustomPlayer>(Context.Guild.Id);
+        if (Context.Guild is not { } guild) return null;
+
+        var player = await audioService.Players.GetPlayerAsync<CustomPlayer>(guild.Id);
 
         if (player is null) {
-            await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties()
-                .WithContent("Não há nada tocando")
-                .WithFlags(MessageFlags.Ephemeral)));
-
+            await SendErrorAsync("Não há nada tocando");
             return null;
         }
 
         if (player.IsGhost) {
-            await player.DisposeAsync();
-
-            await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties()
-                .WithContent("O player estava desconectado, então foi encerrado. Use /play para começar de novo")
-                .WithFlags(MessageFlags.Ephemeral)));
-
+            await player.SafeDisposeAsync();
+            await SendErrorAsync("O player estava desconectado, então foi encerrado. Use /play para começar de novo");
             return null;
         }
 
         if (player.CurrentMessageId != Context.Message.Id) {
-            await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties()
-                .WithContent("Estes controles estão desatualizados")
-                .WithFlags(MessageFlags.Ephemeral)));
-
+            await SendErrorAsync("Estes controles estão desatualizados");
             return null;
         }
 
-        try {
-            var voiceState = await Context.Guild.GetUserVoiceStateAsync(Context.User.Id);
-
-            if (voiceState?.ChannelId is null || voiceState.ChannelId != player.VoiceChannelId) {
-                await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties()
-                    .WithContent("Você precisa estar no mesmo canal de voz que o bot")
-                    .WithFlags(MessageFlags.Ephemeral)));
-
-                return null;
-            }
-        } catch (Exception) {
-            await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties()
-                .WithContent("Você precisa estar no mesmo canal de voz que o bot")
-                .WithFlags(MessageFlags.Ephemeral)));
-            
+        if (!guild.VoiceStates.TryGetValue(Context.User.Id, out var voiceState)
+            || voiceState.ChannelId != player.VoiceChannelId) {
+            await SendErrorAsync("Você precisa estar no mesmo canal de voz que o bot");
             return null;
         }
-        
+
         return player;
     }
 
-    [ComponentInteraction("bt-skip")]
-    public async Task SkipAsync() {
-        var player = await GetPlayerAsync();
-        if (player is null) return;
-
-        await player.Lock.WaitAsync();
-
-        try {
-            player.IsManualSkip = true;
-            await player.SkipAsync();
-            await RespondAsync(InteractionCallback.DeferredModifyMessage);
-        } finally {
-            player.Lock.Release();
-        }
-    }
-
-    [ComponentInteraction("bt-pausePlay")]
-    public async Task PausePlayAsync() {
-        var player = await GetPlayerAsync();
-        if (player is null) return;
-
-        await player.Lock.WaitAsync();
-
-        try {
-            if (player.State == PlayerState.Paused)
-                await player.ResumeAsync();
-            else
-                await player.PauseAsync();
-
-            await player.UpdateControlsAsync();
-
-            await RespondAsync(InteractionCallback.DeferredModifyMessage);
-        } finally {
-            player.Lock.Release();
-        }
-    }
-
-    [ComponentInteraction("bt-shuffle")]
-    public async Task ShuffleAsync() {
-        var player = await GetPlayerAsync();
-        if (player is null) return;
-
-        await player.Lock.WaitAsync();
-
-        try {
-            await player.Queue.ShuffleAsync();
-            await RespondAsync(InteractionCallback.DeferredModifyMessage);
-        } finally {
-            player.Lock.Release();
-        }
-    }
-
-    [ComponentInteraction("bt-loop")]
-    public async Task LoopAsync() {
-        var player = await GetPlayerAsync();
-        if (player is null) return;
-
-        await player.Lock.WaitAsync();
-
-        try {
-            player.RepeatMode = player.RepeatMode == TrackRepeatMode.Track ? TrackRepeatMode.None : TrackRepeatMode.Track;
-
-            await player.UpdateControlsAsync();
-
-            await RespondAsync(InteractionCallback.DeferredModifyMessage);
-        } finally {
-            player.Lock.Release();
-        }
-    }
-
-    [ComponentInteraction("bt-stop")]
-    public async Task StopAsync() {
-        var player = await GetPlayerAsync();
-        if (player is null) return;
-
-        await player.Lock.WaitAsync();
-
-        try {
-            await player.StopAsync();
-            await RespondAsync(InteractionCallback.DeferredModifyMessage);
-        } finally {
-            player.Lock.Release();
-        }
-    }
+    private Task SendErrorAsync(string message) =>
+        FollowupAsync(new InteractionMessageProperties()
+            .WithContent(message)
+            .WithFlags(MessageFlags.Ephemeral));
 }

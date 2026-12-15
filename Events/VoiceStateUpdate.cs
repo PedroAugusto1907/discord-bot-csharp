@@ -1,29 +1,27 @@
 ﻿using DiscordBot.Player;
+using DiscordBot.Services;
 using Lavalink4NET;
-using NetCord;
 using NetCord.Gateway;
 using NetCord.Hosting.Gateway;
 
 namespace DiscordBot.Events;
 
-public class VoiceStateUpdate(IAudioService audioService, GatewayClient client) : IVoiceStateUpdateGatewayHandler {
+public class VoiceStateUpdate(IAudioService audioService, PlayerService playerService, GatewayClient client) : IVoiceStateUpdateGatewayHandler {
     public async ValueTask HandleAsync(VoiceState args) {
-        audioService.Players.TryGetPlayer(args.GuildId, out CustomPlayer? player);
-        if (player is null) return;
+        if (!audioService.Players.TryGetPlayer(args.GuildId, out CustomPlayer? player) || player is null) return;
 
-        if (args.UserId == client.Cache.User?.Id) return;
+        // Se foi o bot que mudou de canal, o player ainda pode estar com o canal antigo
+        var botChannelId = args.UserId == client.Id ? args.ChannelId : player.VoiceChannelId;
+        if (botChannelId is null) return; // bot desconectado: o Lavalink4NET já encerra o player
 
-        if (args.ChannelId == player.VoiceChannelId) return;
+        if (!client.Cache.Guilds.TryGetValue(args.GuildId, out var guild)) return;
 
-        var guild = client.Cache.Guilds[args.GuildId];
+        // O cache pode ainda não refletir este evento, então o estado recebido substitui o do cache
+        var voiceStates = guild.VoiceStates.Values
+            .Where(v => v.UserId != args.UserId)
+            .Append(args);
 
-        var botId = client.Cache.User?.Id;
-
-        var users = guild
-            .VoiceStates.Values.Where(v => v.ChannelId == player.VoiceChannelId)
-            .Count(v => v.UserId != botId && v.UserId != args.UserId);
-
-        if (users == 0) {
+        if (!playerService.HasOtherMembers(voiceStates, botChannelId.Value)) {
             await player.DisposeAsync();
         }
     }

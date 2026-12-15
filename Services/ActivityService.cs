@@ -4,31 +4,51 @@ using NetCord.Gateway;
 namespace DiscordBot.Services;
 
 public class ActivityService(GatewayClient client) {
-    private HashSet<ulong> _startupGuildIds = [];
-    private int _guildCount;
-    public int GuildCount => _guildCount;
+    // Guardar os IDs, e não só a contagem, evita contar de novo um servidor que voltou de indisponibilidade
+    private readonly HashSet<ulong> _guildIds = [];
+    private readonly Lock _gate = new();
 
     public Task InitializeAsync(IEnumerable<ulong> guildIds) {
-        var ids = guildIds.ToList();
-        _startupGuildIds = [..ids];
-        Interlocked.Exchange(ref _guildCount, ids.Count);
-        return UpdatePresenceAsync(ids.Count);
+        int count;
+
+        lock (_gate) {
+            _guildIds.Clear();
+            _guildIds.UnionWith(guildIds);
+            count = _guildIds.Count;
+        }
+
+        return UpdatePresenceAsync(count);
     }
 
-    public bool IsStartupGuild(ulong guildId) => _startupGuildIds.Remove(guildId);
+    public Task GuildJoinedAsync(ulong guildId) {
+        int count;
 
-    public Task GuildJoinedAsync() =>
-        UpdatePresenceAsync(Interlocked.Increment(ref _guildCount));
+        lock (_gate) {
+            if (!_guildIds.Add(guildId)) return Task.CompletedTask;
+            count = _guildIds.Count;
+        }
 
-    public Task GuildLeftAsync() =>
-        UpdatePresenceAsync(Interlocked.Decrement(ref _guildCount));
+        return UpdatePresenceAsync(count);
+    }
+
+    public Task GuildLeftAsync(ulong guildId) {
+        int count;
+
+        lock (_gate) {
+            if (!_guildIds.Remove(guildId)) return Task.CompletedTask;
+            count = _guildIds.Count;
+        }
+
+        return UpdatePresenceAsync(count);
+    }
 
     private async Task UpdatePresenceAsync(int count) {
+        // O tipo Listening já exibe "Ouvindo" antes do nome
         await client.UpdatePresenceAsync(new PresenceProperties(UserStatusType.Online)
             .WithActivities([
                 new UserActivityProperties(
-                    $"Ouvindo música em {count} servidor{(count != 1 ? "es" : "")}",
-                    UserActivityType.Streaming)
+                    $"música em {count} servidor{(count != 1 ? "es" : "")}",
+                    UserActivityType.Listening)
             ]));
     }
 }
